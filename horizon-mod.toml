@@ -1,6 +1,6 @@
 id = "freecam"
 name = "Freecam"
-version = "0.1.0"
+version = "0.1.1"
 description = "Detaches the camera from the player and flies it independently with WASD and the mouse; the player stays put. Toggle with a configurable key."
 authors = ["ein_kaktus_"]
 api = "0.2"
