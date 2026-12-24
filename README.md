@@ -5,10 +5,13 @@ it independently — WASD to move, mouse to look, Shift to boost — while the
 player stays exactly where they were. Toggle it with one key.
 
 The camera is a *render* camera: only the picture, the sound listener and the
-camera-facing billboards follow it. The player, where they aim, the first-person
-hand and which chunks load all stay player-side. Nothing about the player's
-world state is changed or spoofed — this is genuinely client-side, and it does
-nothing a server can see.
+camera-facing billboards follow it. Your body — model, armour, the held item
+and the name tag — stays visible, standing at the spot you triggered freecam
+while the camera flies away from it; the camera-anchored first-person hand
+overlay is suppressed, so the held item never floats over wherever the freecam
+happens to look. Where you aim and which chunks load stay player-side.
+Nothing about the player's world state is changed or spoofed — this is
+genuinely client-side, and it does nothing a server can see.
 
 ## Install
 
@@ -65,6 +68,11 @@ sub-stepping, so it slides along walls instead of stopping dead. With it off
   time freecam is on: movement input is zeroed and momentum/gravity are
   zeroed each tick (client-side only, no packets). You can enable freecam
   mid-fall or mid-jump and the player will hang exactly where they were.
+- **Your body stays visible.** While you fly, your player — model, armour,
+  held item and name tag — keeps standing at the spot you enabled freecam,
+  while the camera flies away from it. The first-person hand overlay is
+  suppressed while flying (the held item draws in the body's hand instead),
+  so nothing floats over the freecam's view.
 - **Enable is jump-free.** The camera starts exactly where your view was —
   the freecam seeds itself from the first rendered frame after the toggle.
 - **Disable snaps back.** Your view is frozen while flying, so turning

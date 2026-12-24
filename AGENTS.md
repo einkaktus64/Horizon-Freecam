@@ -12,6 +12,12 @@ A native Rust Horizon mod (`horizon-mod.toml` id `freecam`, side `client`)
 that detaches the **render camera** from the player and flies it
 independently — WASD + mouse, Shift boost — while the player is fully frozen
 (position *and* rotation). One rebindable key (default F6) toggles it.
+While flying, the player's body — model, armour, the held item and the name
+tag — stays visible, standing at the spot freecam was triggered: the
+`camera_detached` hook reports the camera detached (the game's signal to keep
+drawing the body, a render decision only), and the camera-anchored
+first-person hand/arm passes are cancelled so the held item is not
+duplicated as a floating overlay.
 
 The defining property: **genuinely client-side**. The mod overrides only the
 frame's camera pose and zeroes client-local player state. It sends no
@@ -24,7 +30,7 @@ rejected.
 
 | File | Role |
 | --- | --- |
-| `src/lib.rs` | The `Hooks` impl: registration, translations, tick heartbeat, input hooks, camera override, HUD, lifecycle resets. Thin — all logic lives elsewhere. |
+| `src/lib.rs` | The `Hooks` impl: registration, translations, tick heartbeat, input hooks, camera override, body/hand render hooks, HUD, lifecycle resets. Thin — all logic lives elsewhere. |
 | `src/state.rs` | `ModState` + the per-tick logic that flies the camera (toggle edge, seeding, integration, freeze). |
 | `src/motion.rs` | Pure movement/orientation geometry (vectors, normalization, lerp, turn application, sub-step counts). No SDK types. Unit-tested. |
 | `src/collision.rs` | Per-axis sliding collision with sub-stepping + the embedded-escape hatch. Pure function of a `solid` predicate. Unit-tested. |
@@ -49,13 +55,58 @@ keep vanilla's camera. It is not called on the title screen.
 
 Consequences that shaped the design:
 
-- `set_camera_type` / `camera_detached` are **not needed** — overriding the
-  pose already detaches everything that matters. Do not add them.
+- Overriding the pose detaches the *picture*, but **not** the body: the
+  client applies a mod's `camera_detached` answer to `view.detached`, and the
+  world-pass body draw is gated on it (see "Body visibility" below). The
+  host-side `set_camera_type` / camera-detach methods remain unneeded — do
+  not add them.
 - `camera_pose.position` is the **eye/render camera space** — the same space
   `camera_pose` writes into. This is why seeding uses the event itself (see
   below), not `host.camera()` + an eye-height guess.
 - The player's `player_turn` is what delivers mouse deltas; it must stay
   grabbed (vanilla's own behavior). **Never call `set_mouse_grabbed(false)`.**
+
+### Body visibility while flying (why `camera_detached` / `render_hand` / `render_arm` exist)
+
+`camera_pose` alone moves the picture but does **not** set `view.detached`
+(client `game/native_hooks/shared.rs:4559-4578`, `native_camera_pose_now`
+only mutates position/yaw/pitch). The body-draw gate is:
+`game/interface/perspective.rs:452` (the mod's `camera_detached` answer is
+applied to `view.detached`) → `perspective.rs:860-861`
+(`own_body_in_view = view.detached || sleeping`) → `perspective.rs:865-870`
+(`player_model_shown`) → `perspective.rs:912` (bails when the body isn't
+shown). So with only `camera_pose`, the player's model is never drawn in the
+world pass — the symptom that motivated this rework (invisible body, held
+item floating as a camera-anchored overlay). While active the mod therefore:
+
+- answers **`camera_detached`** with `Some(true)` — the game keeps drawing the
+  player's body (model, armour, held-item layer) at the player's frozen
+  position while the camera flies away from it. Render decision only: camera
+  position/perspective untouched, no packet. First `Some` wins and later mods
+  are skipped (`dispatch_camera_detached`, generated API ~19127-19128), so it
+  must be answered every frame while active and `None` when inactive.
+- **cancels `render_hand`** (`Flow::Cancel`) — the camera-anchored first-person
+  hand fires once per hand per frame (client `game/interface/frame_geometry.rs:324`);
+  cancelling removes the floating overlay. The held item still draws on the
+  drawn body's hand (the body's `held_item_geometry` layer), so it is not lost.
+- **cancels `render_arm`** — the camera-anchored arm pose passes (the empty
+  main hand's arm and the arm under a held map) for the same reason. The
+  body's arms belong to the player model and are untouched by this.
+
+The **name tag needs no hook**: with `view.detached` true, `hides_as_camera`
+(client `game/network/remote_camera.rs:769-775`:
+`!view_detached && remote_camera_id == Some(id)`) stops hiding the camera
+entity, the local player enters the name-tag batch pass
+(`game/interface/names.rs` ~296-390), and vanilla's `name_shown` (client-core
+`scoreboard.rs:680-694`) computes `true` for it — `is_camera` is hardcoded
+`false` in that pass, the `(!is_own || !is_vehicle)` clause passes, and the
+player clauses pass — so `RenderNameTagEvent.visible` starts `true` and
+vanilla draws the tag. A `render_name_tag` listener is only needed to *change*
+that (hide/retext); this mod never does.
+
+`render_first_person_body` is **not used**: it only fires while the body is
+*not* in view (client `game/modding/native_mob_draw.rs:189-207`), i.e. exactly
+when freecam is off — irrelevant here.
 
 ### Seeding (jump-free enable)
 
@@ -241,6 +292,12 @@ of the pinned horizon rev
 | Gravity is applied **after** the move in Horizon's motion sim (not vanilla's gravity-before-move): `travel_in_air` runs `move_self` inside `relative_friction_movement`, then `velocity.y -= effective_gravity()`; `travel_in_fluid` moves before its gravity sink — so zeroing velocity before the tick freezes gravity too | `horizon-world/src/living_air.rs` (`travel_in_air`, `relative_friction_movement`); `horizon-world/src/living_fluid.rs`; `crates/horizon-client/src/motion.rs` (`player_travel`/`living_travel`) |
 | `client_tick_pre` fires **before** `Game::tick()` (the player's move), strictly 1:1 per client tick — velocity zeroing there always lands before any movement | `game/runtime/client_tick_steps.rs` (`native_client_tick_pre()` → `self.tick()`) |
 | `player_tick_pre` hook **does exist** (`HookId::PlayerTickPre`, `PlayerTickPreEvent{player}`, before the player-tick body, dispatched only when listened); velocity writes are "typically called from `player_tick_pre`" — this mod uses `client_tick_pre` instead (fires before the whole tick; already the toggle/integrate heartbeat) | generated `mod_api_generated.rs`; `game/network/remote/tick.rs`; `game/modding/native_motion.rs` (`set_local_player_velocity` docs) |
+| `camera_detached(&dyn ClientHost, &mut CameraDetachedEvent) -> Option<bool>` — `Some(true)` sets `view.detached`, the gate for the world-pass body draw (model/armour/held-item layers); first `Some` wins, later mods skipped; does not move the camera | generated file (6897-6903, 19125-19128); client `game/interface/perspective.rs` (452, 860-861, 865-870, 912, 1309-1310) |
+| `render_hand(...) -> Flow`; `RenderHandEvent { render, draw, cancelled }` — fires once per hand per frame; `Flow::Cancel` removes the camera-anchored hand + held-item overlay; the body's held item is a separate layer | generated file (4183-4189, 15398-15410); client `game/interface/frame_geometry.rs:324`; `native_hooks/render_hand.rs` |
+| `render_arm(...) -> Flow`; `RenderArmEvent { player, player_entity_id, left, draw, cancelled }` — cancels the camera-anchored arm pose passes ("lit with the light at the eyes"); the body's arms are part of the player model | generated file (10505-10515, 23772-23783) |
+| The local player's name tag **draws automatically while detached** — `hides_as_camera` opens when `view.detached`, vanilla `name_shown` is true for the own player in the batch pass (`is_camera` hardcoded false there); no `render_name_tag` listener needed | client `game/network/remote_camera.rs:769-775`; `game/interface/names.rs` (~296-390); client-core `scoreboard.rs:680-694` |
+| `render_first_person_body` only fires while the body is **not** in view (`own_body_in_view() == false`) — irrelevant once `camera_detached` is answered; not used | client `game/modding/native_mob_draw.rs:189-207`; generated file (10516-10523, 23784-23793) |
+| No client-side ghost-entity spawn API exists (`summon` is `ServerHost`-only, server-authoritative); spectator mode is server-authoritative game state — neither is a valid path for this mod | client `host/entities.rs:95`; `remote_camera.rs` |
 
 **If you change any of this usage, re-verify and update this table.**
 
@@ -259,8 +316,10 @@ synchronous, and verified.
 - **No allocations in tick/render hot paths.** The only sanctioned
   allocations: the HUD speed-line rebuild (only when the displayed value
   changes) and the optional collision `Vec` (off by default). Everything else
-  in `client_tick_pre`, `camera_pose`, `movement_input`, `player_turn`,
-  `render_gui_post` is allocation-free.
+  in `client_tick_pre`, `camera_pose`, `camera_detached`, `render_hand`,
+  `render_arm`, `movement_input`, `player_turn`, `render_gui_post` is
+  allocation-free (the three render hooks are single `st.active` reads under
+  the existing lock).
 - No blocking calls in render hooks; host reads are cheap lookups (the game
   caches settings per key).
 - Handle API `Result`/`Option` without panicking (`let _ = ...` on
@@ -279,12 +338,16 @@ cargo test                                     # 30 unit tests: motion + collisi
 cargo horizon-mod build                        # target/horizon-mod/freecam.hmod + native .so
 ```
 
-All five pass as of the current tree. **Verification status: compile + unit
-tests only — there has been no in-game runtime testing.** Any claim about
-runtime behavior must say so. The pure-math unit tests (diagonal normalization,
-yaw conventions, lerp endpoints, pitch clamp, sub-step counts, slide
+All five pass as of the current tree. **Verification status:** the camera
+flight itself was confirmed in-game by the player (an earlier build of this
+mod); the body-visibility rework (`camera_detached` / `render_hand` /
+`render_arm`) is **source-verified and compile/unit-tested, not yet
+runtime-confirmed** — the player will test it in-game. Any claim about runtime
+behavior must say so. The pure-math unit tests (diagonal normalization, yaw
+conventions, lerp endpoints, pitch clamp, sub-step counts, slide
 refusal/sliding/escape) are the regression net for geometry changes; add tests
-with any change to `motion.rs`/`collision.rs`/`state.rs`.
+with any change to `motion.rs`/`collision.rs`/`state.rs` (the rework added
+none — it touched no pure module; the new hooks are thin `st.active` reads).
 
 ## 13. Agent delegation rules
 

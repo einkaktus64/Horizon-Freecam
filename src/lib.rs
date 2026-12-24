@@ -4,16 +4,26 @@
 //! ## How it works (verified against the pinned Horizon client)
 //!
 //! The camera is separated from the player through the [`camera_pose`] hook,
-//! which lets a mod override the frame's camera position, yaw and pitch. Only
-//! the picture, the sound listener and the camera-facing billboards follow it;
-//! the player, where they aim, the first-person hand and which chunks load all
-//! stay player-side — nothing about the player's world state is changed or
-//! spoofed, which is what makes this a genuinely client-side freecam.
+//! which lets a mod override the frame's camera position, yaw and pitch. The
+//! picture, the sound listener and the camera-facing billboards follow it;
+//! the player, where they aim and which chunks load all stay player-side —
+//! nothing about the player's world state is changed or spoofed, which is what
+//! makes this a genuinely client-side freecam.
 //!
 //! While active:
 //! - [`camera_pose`] draws the world from the freecam's own position and
 //!   orientation. The position is seeded from the first pose after enabling —
 //!   the exact render space written back into — so enabling never jumps.
+//! - [`camera_detached`] reports the camera as detached from the player, the
+//!   game's signal to keep drawing the player's body — model, armour, the held
+//!   item in its hand and the name tag — at the spot freecam was triggered.
+//!   The player never moved, so the body stands still there while the camera
+//!   flies. It is a render decision only: the camera's position and perspective
+//!   are untouched and no packet is sent.
+//! - [`render_hand`] and [`render_arm`] are cancelled while flying: the
+//!   first-person hand and arm are anchored to the detached camera and would
+//!   float over whatever the freecam looks at. The held item belongs to the
+//!   drawn body's hand instead, so only the camera-anchored copy goes away.
 //! - [`movement_input`] is zeroed, so movement keys never walk the player.
 //! - [`player_turn`] deltas drive the freecam's orientation and the event is
 //!   cancelled, freezing the player's view.
@@ -58,11 +68,11 @@ mod state;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mod_api::{
-    CameraPoseEvent, ClientHost, ClientLevelLoadEvent, ClientLevelUnloadEvent,
+    CameraDetachedEvent, CameraPoseEvent, ClientHost, ClientLevelLoadEvent, ClientLevelUnloadEvent,
     ClientPlayerCloneEvent, ClientPlayerLoggingInEvent, ClientPlayerLoggingOutEvent,
     ClientSetupEvent, ClientTickPreEvent, Corner, Flow, Hooks, KeyConflictContext, KeyRegistration,
-    MovementInputEvent, PlayerTurnEvent, Registrar, RegistrationContext, RenderGuiPostEvent,
-    SettingSpec,
+    MovementInputEvent, PlayerTurnEvent, Registrar, RegistrationContext, RenderArmEvent,
+    RenderGuiPostEvent, RenderHandEvent, SettingSpec,
 };
 
 use crate::config::*;
@@ -259,6 +269,52 @@ impl Hooks for Freecam {
         event.position.copy_from_slice(&p);
         event.yaw = st.orientation.yaw as f32;
         event.pitch = st.orientation.pitch as f32;
+    }
+
+    /// While flying, report the camera as detached from the player
+    /// (`Camera.isDetached`). That is the game's signal to keep drawing the
+    /// player's body — model, armour, the held item in its hand and the name
+    /// tag — at the spot freecam was triggered: the player never moved, so the
+    /// body stands still there while the camera flies away from it. It changes
+    /// nothing about the camera's position or perspective and sends no packet;
+    /// it is purely a client-side render decision. Outside freecam the camera
+    /// type's own answer stands (`None`), untouched.
+    fn camera_detached(
+        &self,
+        _host: &dyn ClientHost,
+        _event: &mut CameraDetachedEvent,
+    ) -> Option<bool> {
+        if lock(&self.state).active {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// While flying, cancel the first-person hand pass: it is anchored to the
+    /// detached camera, so a held item would float over whatever the freecam
+    /// happens to look at. The held item belongs to the drawn body's hand
+    /// instead (see [`camera_detached`]); cancelling this removes only the
+    /// camera-anchored copy, never the body's. Outside freecam this is
+    /// vanilla's hand, untouched.
+    fn render_hand(&self, _host: &dyn ClientHost, _event: &mut RenderHandEvent<'_, '_>) -> Flow {
+        if lock(&self.state).active {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    /// While flying, cancel the camera-anchored arm passes (the empty main
+    /// hand's arm and the arm under a held map) for the same reason as
+    /// [`render_hand`]. The drawn body's arms belong to the player model and
+    /// are untouched by this. Outside freecam this is vanilla's arm.
+    fn render_arm(&self, _host: &dyn ClientHost, _event: &mut RenderArmEvent<'_>) -> Flow {
+        if lock(&self.state).active {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
     }
 
     /// The on-screen indicator: a small tag in the bottom-right corner while
