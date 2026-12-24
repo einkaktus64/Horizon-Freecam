@@ -1,0 +1,162 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# One run per ref at a time: two quick merges must not race the auto-release
+# bump (the queued run re-reads the fresh origin/main before pushing).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# Least privilege: the check job only reads. The auto-release job writes the
+# version-bump commit and its tag; the release job writes only to create the
+# GitHub Release.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    # The release bot's own bump commit (marked [release-bot]) is a no-op here
+    # and in auto-release, so the version bump never re-triggers this job.
+    # Note: [skip ci] cannot be used for this — it would also suppress the
+    # tag-triggered release run, which must always fire.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !contains(github.event.head_commit.message, '[release-bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-10-16
+        with:
+          components: rustfmt, clippy
+          toolchain: stable
+          # `cargo horizon-mod check` type-checks the pinned SDK for host and
+          # wasm32, so the wasm target must exist even for a native mod.
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-horizon-mod for pinned Horizon commit
+        run: |
+          HORIZON_REV="$(python3 -c 'import tomllib; print(tomllib.load(open("horizon-mod.toml", "rb"))["native"]["horizon"])')"
+          cargo install --locked --git https://github.com/horizon-rust/horizon --rev "$HORIZON_REV" cargo-horizon-mod
+
+      # Fetches the pinned SDK into .horizon/ (gitignored) and validates the
+      # manifest and the API items the mod uses.
+      - name: Fetch pinned SDK and check the mod
+        run: cargo horizon-mod check
+
+      - name: Format, clippy, and unit tests
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      # The release build. The SDK pins its own rustc; the toolchain falls back
+      # to a rustup toolchain of that exact version when the PATH one differs.
+      - name: Install the SDK's pinned Rust toolchain
+        run: |
+          rust="$(python3 -c 'import json; print(json.load(open(".horizon/sdk/sdk.json"))["toolchain"]["rust"])')"
+          rustup toolchain install "$rust" --profile minimal
+
+      - name: Build the release .hmod and verify the package
+        run: |
+          cargo horizon-mod build
+          cargo horizon-mod check target/horizon-mod/freecam.hmod
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freecam-hmod
+          path: target/horizon-mod/freecam.hmod
+          if-no-files-found: error
+          retention-days: 30
+
+  # Every validated push to main cuts a release automatically: bump the manifest
+  # patch version, commit it back, and tag it. The tag push lands in the release
+  # job below, which is the single publisher. The [release-bot] marker in the
+  # commit message makes the bot's own commit a no-op in check and here, so the
+  # bump never re-triggers this job.
+  auto-release:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[release-bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Bump the version and tag the release
+        run: |
+          set -euo pipefail
+          # Work from the freshest origin/main so a merge landing while this
+          # job runs is included, never fought.
+          git fetch origin main
+          version="$(git show origin/main:horizon-mod.toml | python3 -c 'import tomllib,sys; print(tomllib.load(sys.stdin.buffer)["version"])')"
+          IFS=. read -r major minor patch <<<"$version"
+          next="$major.$minor.$((patch + 1))"
+          git checkout -q -B ci/auto-release origin/main
+          sed -i "s/^version = \"[^\"]*\"/version = \"$next\"/" horizon-mod.toml
+          # The edit must have landed; fail loudly rather than tag a lie.
+          grep -q "^version = \"$next\"" horizon-mod.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add horizon-mod.toml
+          git commit -m "chore(release): v$next [release-bot]"
+          git tag "v$next"
+          git push origin HEAD:main "refs/tags/v$next"
+          echo "Cut v$next: the tag push triggers the release job."
+
+  release:
+    needs: check
+    # Only a `v*` tag publishes — pushes to main get there automatically via
+    # auto-release; tags cut by hand publish the same way.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The tag and the manifest version name the same release
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("horizon-mod.toml", "rb"))["version"])')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match horizon-mod.toml version $version"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: freecam-hmod
+          path: dist
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum freecam.hmod | cut -d' ' -f1 > freecam.hmod.sha256
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="Freecam ${GITHUB_REF_NAME#v}: detaches the camera from the player and flies it independently with WASD and the mouse; the player stays put. Toggle with a configurable key.
+
+          Native mod: install through the Horizon launcher (or copy into horizon-native-mods/ and enable); the launcher builds it for your game build."
+          gh release create "$GITHUB_REF_NAME" \
+            dist/freecam.hmod \
+            dist/freecam.hmod.sha256 \
+            --title "Freecam ${GITHUB_REF_NAME#v}" \
+            --notes "$notes"
